@@ -560,6 +560,9 @@
       <div class="row">
         <button class="primary hidden" id="btnConnect">Choose the app folder</button>
         <button class="primary hidden" id="btnReconnect">Reconnect to my records file</button>
+        <button class="primary hidden" id="btnCloud">Connect to Google Sheets</button>
+        <button class="ghost hidden" id="btnRefresh">Refresh</button>
+        <button class="ghost hidden" id="btnDisconnect">Disconnect</button>
         <button class="ghost" id="btnDownload">Download Excel copy</button>
       </div>
     </div>
@@ -642,8 +645,11 @@
   var C = window.DCBB, $ = function (id) { return document.getElementById(id); };
   var HTML_NAME = 'Daily Closing Bank Balance.html', ACC_FILE = 'Account_List.json';
   var editingId = null, editErr = '', savedDir = null;
-  var hasFS = 'showDirectoryPicker' in window;
-  var model = C.emptyModel(), dirH = null, recH = null, fileStamp = null, lastSaved = '', mode = 'none'; // none | file | browser
+  // CLOUD = true only in the website build: records live in a shared Google Sheet (see "Google Sheets\Code.gs").
+  var CLOUD = true;
+  var hasFS = !CLOUD && 'showDirectoryPicker' in window;
+  var model = C.emptyModel(), dirH = null, recH = null, fileStamp = null, lastSaved = '', mode = 'none'; // none | file | browser | cloud
+  var cloud = null, cloudVersion = null, lastSync = '';
   var curDate = C.isoToday();
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -731,9 +737,85 @@
     }
   }
 
+  // ---------- Google Sheets (website build) ----------
+  // The Web app URL and access key are typed in once on each device and kept in this browser only - never in the website code.
+  function cloudGet() { try { var c = JSON.parse(LS.getItem('dcbb-cloud') || 'null'); return c && c.url && c.key ? c : null; } catch (e) { return null; } }
+  async function api(action, extra) {
+    var body = Object.assign({ action: action, key: cloud.key }, extra || {});
+    var r;
+    try { r = await fetch(cloud.url, { method: 'POST', body: JSON.stringify(body), redirect: 'follow' }); }
+    catch (e) { throw new Error('Cannot reach Google Sheets. Check your internet connection.'); }
+    var j; try { j = await r.json(); } catch (e) { throw new Error('Google Sheets gave an unexpected answer (HTTP ' + r.status + '). Check the Web app URL and that it is deployed for "Anyone".'); }
+    if (!j.ok && !j.conflict) throw new Error(j.error || 'Google Sheets refused the request.');
+    return j;
+  }
+  async function cloudLoad() {
+    var j = await api('load');
+    var m = C.emptyModel();
+    m.accounts = C.accountsFromJson(JSON.stringify({ accounts: j.accounts || [] }));
+    m.records = (j.records || []).map(function (r) {
+      var o = { date: r.date || null, holder: r.holder || '', bank: r.bank || '', account: r.account || '', balance: typeof r.balance === 'number' ? r.balance : null,
+        recordedAt: r.recordedAt || '', note: r.note || '', accId: r.accId || '' };
+      if (r.balanceRaw != null && o.balance == null) o.balanceRaw = String(r.balanceRaw);
+      if (!o.date && r.dateRaw) o.dateRaw = String(r.dateRaw);
+      return o;
+    });
+    model = m; cloudVersion = j.version; mode = 'cloud'; lastSync = C.stamp();
+  }
+  async function connectCloud() {
+    var c = cloudGet() || { url: '', key: '' };
+    var ok = await ask('Connect to Google Sheets',
+      '<p>Type the <b>Web app URL</b> and <b>access key</b> you got from the person who set up the Google Sheet. They are kept in this browser only.</p>' +
+      '<label>Web app URL<input id="cUrl" type="url" style="width:100%" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(c.url) + '"></label><br>' +
+      '<label>Access key<input id="cKey" type="password" style="width:100%" autocomplete="off" value="' + esc(c.key) + '"></label>', 'Connect');
+    if (!ok) return;
+    var url = $('cUrl').value.trim(), key = $('cKey').value.trim();
+    if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { msg('fileMsg', 'err', 'That Web app URL doesn\'t look right. It should start with <b>https://script.google.com/macros/s/</b> and end with <b>/exec</b>.'); return; }
+    if (!key) { msg('fileMsg', 'err', 'Please type the access key.'); return; }
+    cloud = { url: url, key: key };
+    msg('fileMsg', 'info', 'Connecting to Google Sheets…');
+    try { await cloudLoad(); } catch (e) { cloud = null; mode = 'none'; msg('fileMsg', 'err', '<b>Not connected.</b> ' + esc(e.message)); render(); return; }
+    LS.setItem('dcbb-cloud', JSON.stringify(cloud));
+    msg('fileMsg', 'good', '✔ Connected. Everyone using this Google Sheet now sees the same accounts and balances.');
+    render();
+  }
+  async function refreshCloud(quiet) {
+    if (mode !== 'cloud') return;
+    try { await cloudLoad(); render(); if (!quiet) msg('fileMsg', 'good', '✔ Loaded the latest data from Google Sheets.'); }
+    catch (e) { msg('fileMsg', 'err', 'Could not refresh: ' + esc(e.message)); }
+  }
+  async function disconnectCloud() {
+    if (!(await ask('Disconnect from Google Sheets?', '<p>This browser will forget the Web app URL and access key. The data stays safe in the Google Sheet. You can connect again any time.</p>', 'Disconnect'))) return;
+    LS.removeItem('dcbb-cloud'); cloud = null; mode = 'none'; model = C.emptyModel(); cloudVersion = null;
+    msg('fileMsg', 'info', 'Disconnected.'); render();
+  }
+  // See other people's saves: check every 30 seconds (and when you come back to the tab), only while you are not typing.
+  async function autoSync() {
+    if (mode !== 'cloud' || document.hidden || $('dlg').open || editingId) return;
+    var a = document.activeElement;
+    if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.closest('#app')) return;
+    if (Object.keys(getDraft()).length) return; // you have typed figures not saved yet: don't redraw under them
+    try { var j = await api('version'); if (j.version !== cloudVersion) { await cloudLoad(); render(); msg('fileMsg', 'info', 'Updated with the latest changes from your team (' + lastSync + ').'); } } catch (e) { }
+  }
+
   /* Save the whole model. Never overwrites a file that was changed outside the app since it was opened. */
   async function persist(next) {
     if (mode === 'browser') { LS.setItem('dcbb-model', JSON.stringify(next)); lastSaved = C.stamp(); return true; }
+    if (mode === 'cloud') {
+      try {
+        var j = await api('save', { baseVersion: cloudVersion, accounts: JSON.parse(C.accountsToJson(next)).accounts, records: next.records });
+        if (j.conflict) {
+          await cloudLoad(); render();
+          msg('saveMsg', 'warn', '<b>Not saved.</b> Someone else saved changes to the Google Sheet just now. I loaded the latest data so nothing gets overwritten. Your typed figures are still on the form — check them and save again.');
+          return false;
+        }
+        cloudVersion = j.version; lastSaved = C.stamp(); lastSync = lastSaved;
+        return true;
+      } catch (e) {
+        msg('saveMsg', 'err', '<b>Not saved.</b> ' + esc(e.message) + ' Your typed figures are kept on the form.');
+        return false;
+      }
+    }
     try {
       var fh = null; try { fh = await recH.getFileHandle(C.FILE_NAME); } catch (e) { fh = null; }
       if (fh && fileStamp !== null && (await fh.getFile()).lastModified !== fileStamp || fh && fileStamp === null) {
@@ -757,8 +839,10 @@
   // ---------- screen ----------
   function renderWhere() {
     var w = $('whereText');
-    ['btnConnect', 'btnReconnect'].forEach(function (b) { $(b).classList.add('hidden'); });
-    if (mode === 'file') w.innerHTML = 'Saving to <b>' + esc(dirH.name) + '\\Records\\' + C.FILE_NAME + '</b>' + (lastSaved ? ' · last saved ' + lastSaved : fileStamp ? '' : ' · new file, made on first save');
+    ['btnConnect', 'btnReconnect', 'btnCloud', 'btnRefresh', 'btnDisconnect'].forEach(function (b) { $(b).classList.add('hidden'); });
+    if (mode === 'cloud') { w.innerHTML = '<b>Connected to Google Sheets</b> · shared with your team · last synced ' + esc(lastSync) + (lastSaved ? ' · last saved ' + esc(lastSaved) : ''); $('btnRefresh').classList.remove('hidden'); $('btnDisconnect').classList.remove('hidden'); }
+    else if (CLOUD) { w.innerHTML = '<div class="msg warn" style="margin:0;font-size:15px">⚠ <b>First time on this device:</b> click <b>Connect to Google Sheets</b> and type the Web app URL and access key from the person who set up the Sheet. Nothing can be saved until you do this.</div>'; $('btnCloud').classList.remove('hidden'); }
+    else if (mode === 'file') w.innerHTML = 'Saving to <b>' + esc(dirH.name) + '\\Records\\' + C.FILE_NAME + '</b>' + (lastSaved ? ' · last saved ' + lastSaved : fileStamp ? '' : ' · new file, made on first save');
     else if (mode === 'browser') w.innerHTML = '<b>Saved in this browser only.</b> Use Chrome or Edge to save straight into the Excel file. Click <b>Download Excel copy</b> after each day.';
     else if (savedDir) { w.innerHTML = '<div class="msg warn" style="margin:0;font-size:15px">⚠ Click <b>Reconnect to my records file</b> to load your accounts and balances from <b>' + esc(savedDir.name) + '\\Records</b>. Your browser asks this once each time the app opens.</div>'; $('btnReconnect').classList.remove('hidden'); }
     else { w.innerHTML = '<div class="msg warn" style="margin:0;font-size:15px">⚠ <b>First time:</b> click <b>Choose the app folder</b> and pick the <b>Daily Closing Bank Balance</b> folder, then click <b>Edit files</b>. Your records will be saved in its <b>Records</b> folder. Nothing can be saved until you do this.</div>'; $('btnConnect').classList.remove('hidden'); }
@@ -768,7 +852,8 @@
   /* Before a folder is chosen nothing can be saved: ask for the folder first, never save to an empty list by mistake. */
   function needFolder(where) {
     if (mode !== 'none') return false;
-    msg(where, 'warn', 'Your records file isn\'t open yet. Click <b>' + (savedDir ? 'Reconnect to my records file' : 'Choose the app folder') + '</b> at the top first, then try again.');
+    msg(where, 'warn', CLOUD ? 'Not connected yet. Click <b>Connect to Google Sheets</b> at the top first, then try again.'
+      : 'Your records file isn\'t open yet. Click <b>' + (savedDir ? 'Reconnect to my records file' : 'Choose the app folder') + '</b> at the top first, then try again.');
     window.scrollTo(0, 0);
     return true;
   }
@@ -1101,7 +1186,21 @@
   });
   window.addEventListener('beforeunload', function (e) { if (Object.keys(getDraft()).length) { e.preventDefault(); e.returnValue = ''; } });
 
+  $('btnCloud').onclick = connectCloud; $('btnRefresh').onclick = function () { refreshCloud(false); }; $('btnDisconnect').onclick = disconnectCloud;
+
   (async function start() {
+    if (CLOUD) {
+      render();
+      cloud = cloudGet();
+      if (cloud) {
+        msg('fileMsg', 'info', 'Loading from Google Sheets…');
+        try { await cloudLoad(); msg('fileMsg', '', ''); } catch (e) { mode = 'none'; msg('fileMsg', 'err', '<b>Could not load from Google Sheets.</b> ' + esc(e.message) + ' Click <b>Connect to Google Sheets</b> to check the URL and key.'); }
+        render();
+      }
+      setInterval(autoSync, 30000);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) autoSync(); });
+      return;
+    }
     if (!hasFS) {
       mode = 'browser';
       try { var m = JSON.parse(LS.getItem('dcbb-model') || 'null'); if (m) { model = m; model.issues = []; } } catch (e) { }
